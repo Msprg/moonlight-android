@@ -86,6 +86,7 @@ import java.lang.reflect.Method;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.Collections;
 import java.util.Locale;
 
 
@@ -98,6 +99,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // Only 2 touches are supported
     private final TouchContext[] touchContextMap = new TouchContext[2];
     private long threeFingerDownTime = 0;
+    private long nativeTouchKeyboardTapDownTime = 0;
 
     private static final int REFERENCE_HORIZ_RES = 1280;
     private static final int REFERENCE_VERT_RES = 720;
@@ -109,6 +111,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private static final int STYLUS_UP_DEAD_ZONE_RADIUS = 50;
 
     private static final int THREE_FINGER_TAP_THRESHOLD = 300;
+
+    // Games commonly use 3 or more simultaneous touches, so the keyboard
+    // gesture requires more fingers when touches are passed to the host.
+    private static final int NATIVE_TOUCH_KEYBOARD_TAP_FINGERS = 5;
 
     private ControllerHandler controllerHandler;
     private KeyboardTranslator keyboardTranslator;
@@ -249,6 +255,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // allows proper touch splitting, which the OSC relies upon.
         View backgroundTouchView = findViewById(R.id.backgroundTouchView);
         backgroundTouchView.setOnTouchListener(this);
+
+        if (prefConfig.nativeTouch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Ask the OS not to steal touches near the screen edges for the back gesture,
+            // since that would cancel touches that are intended for the host.
+            backgroundTouchView.addOnLayoutChangeListener(
+                    (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
+                            v.setSystemGestureExclusionRects(Collections.singletonList(
+                                    new Rect(0, 0, right - left, bottom - top))));
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             // Request unbuffered input event dispatching for all input classes we handle here.
@@ -1815,6 +1830,30 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
+    // Toggles the keyboard on a quick multi-finger tap. The touches are still sent to the host.
+    private void handleNativeTouchKeyboardGesture(MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_POINTER_DOWN:
+                if (event.getPointerCount() == NATIVE_TOUCH_KEYBOARD_TAP_FINGERS) {
+                    nativeTouchKeyboardTapDownTime = event.getEventTime();
+                }
+                break;
+
+            case MotionEvent.ACTION_UP:
+                // All fingers up
+                if ((event.getFlags() & MotionEvent.FLAG_CANCELED) == 0 &&
+                        event.getEventTime() - nativeTouchKeyboardTapDownTime < THREE_FINGER_TAP_THRESHOLD) {
+                    toggleKeyboard();
+                }
+                nativeTouchKeyboardTapDownTime = 0;
+                break;
+
+            case MotionEvent.ACTION_CANCEL:
+                nativeTouchKeyboardTapDownTime = 0;
+                break;
+        }
+    }
+
     // Returns true if the event was consumed
     // NB: View is only present if called from a view callback
     private boolean handleMotionEvent(View view, MotionEvent event) {
@@ -2052,6 +2091,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 int eventX = (int)(event.getX(actionIndex) + xOffset);
                 int eventY = (int)(event.getY(actionIndex) + yOffset);
 
+                // If this host supports touch events and native touch is enabled, send it directly
+                // as a touch event. This must come before the 3 finger gesture handling, because
+                // the host needs to see every touch. If the host doesn't support touch events,
+                // we fall back to the trackpad or absolute touch behavior below.
+                if (prefConfig.nativeTouch && view != null && trySendTouchEvent(view, event)) {
+                    handleNativeTouchKeyboardGesture(event);
+                    return true;
+                }
+
                 // Special handling for 3 finger gesture
                 if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN &&
                         event.getPointerCount() == 3) {
@@ -2066,15 +2114,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                     return true;
                 }
-
-                // TODO: Re-enable native touch when have a better solution for handling
-                // cancelled touches from Android gestures and 3 finger taps to activate
-                // the software keyboard.
-                /*if (!prefConfig.touchscreenTrackpad && trySendTouchEvent(view, event)) {
-                    // If this host supports touch events and absolute touch is enabled,
-                    // send it directly as a touch event.
-                    return true;
-                }*/
 
                 TouchContext context = getTouchContext(actionIndex);
                 if (context == null) {
