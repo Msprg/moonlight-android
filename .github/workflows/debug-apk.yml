@@ -52,16 +52,27 @@ jobs:
             echo "::warning::DEBUG_KEYSTORE_BASE64 is not set, so this APK will be signed with a temporary key"
             exit 0
           fi
-          mkdir -p "$HOME/.android"
-          echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
+          # Set this explicitly, because the default location depends on the runner's environment
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user-home"
+          echo "ANDROID_USER_HOME=$ANDROID_USER_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$ANDROID_USER_HOME"
+          echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > "$ANDROID_USER_HOME/debug.keystore"
+          fingerprint=$(keytool -exportcert -keystore "$ANDROID_USER_HOME/debug.keystore" \
+            -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)
+          echo "EXPECTED_CERT_SHA256=$fingerprint" >> "$GITHUB_ENV"
 
       - name: Build
         run: ./gradlew assembleNonRootDebug
 
-      - name: Show signing certificate
+      - name: Verify signing certificate
         run: |
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
-          "$apksigner" verify --print-certs app/build/outputs/apk/nonRoot/debug/*.apk
+          certs=$("$apksigner" verify --print-certs app/build/outputs/apk/nonRoot/debug/*.apk)
+          echo "$certs"
+          if [ -n "$EXPECTED_CERT_SHA256" ] && ! grep -q "$EXPECTED_CERT_SHA256" <<< "$certs"; then
+            echo "::error::The APK is not signed with the key from DEBUG_KEYSTORE_BASE64"
+            exit 1
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
